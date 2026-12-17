@@ -113,7 +113,7 @@ fn build(mut doc: Doc) -> Result<Forge, Vec<String>> {
         types,
         errors,
         strings,
-        name_ids,
+        names,
         fields,
         members,
         values,
@@ -124,21 +124,23 @@ fn build(mut doc: Doc) -> Result<Forge, Vec<String>> {
         return Err(errors);
     }
     // The OpenAPI Object's own, then the Info Object's.
-    let document: Vec<(String, Json)> = [document_extensions, info.extensions]
-        .into_iter()
-        .flat_map(|span| extensions.get(span).iter().cloned())
-        .collect();
-    let document_extensions = extensions.extend(document);
+    let document_extensions = if document_extensions.is_empty() {
+        info.extensions
+    } else if info.extensions.is_empty() {
+        document_extensions
+    } else {
+        let start = extensions.start();
+        extensions.push_span(document_extensions);
+        extensions.push_span(info.extensions);
+        extensions.finish(start)
+    };
     sort(&mut groups, &methods);
     // The root has no entry: the top level of `x-forge-commands` holds the
     // entries of the groups inside it.
     let top = mem::take(&mut groups[GroupId::ROOT.index()].groups);
     describe(&mut groups, &top, &mut commands);
     groups[GroupId::ROOT.index()].groups = top;
-    let mut names = vec![Name::default(); name_ids.len()];
-    for (name, id) in name_ids {
-        names[id.index()] = name;
-    }
+
     let mut forge = Forge {
         description: description(&info),
         version: info.version,
@@ -248,16 +250,17 @@ fn place_models(forge: &mut Forge) {
     } = forge;
     let types = Types { types, fields, members };
     let mut walk = Vec::new();
-    // The models each model uses directly.
-    let mut uses: Vec<Vec<ModelId>> = Vec::with_capacity(models.len());
+    // The models each model uses directly, stored flat as (start, end) ranges.
+    let mut uses_buf: Vec<ModelId> = Vec::with_capacity(models.len() * 2);
+    let mut uses_range: Vec<(usize, usize)> = Vec::with_capacity(models.len());
     for model in models.iter() {
-        let mut used = Vec::new();
-        models_in(&types, model.ty, &mut used, &mut walk);
-        uses.push(used);
+        let start = uses_buf.len();
+        models_in(&types, model.ty, &mut uses_buf, &mut walk);
+        uses_range.push((start, uses_buf.len()));
     }
-    // The groups shared by every use of each model so far, from the root
-    // down; none for a model not yet reached.
-    let mut shared: Vec<Option<Vec<GroupId>>> = vec![None; models.len()];
+    // The shared prefix of every use of each model so far, represented as
+    // `(first_group, prefix_len)` into `groups[first_group].path`.
+    let mut shared: Vec<Option<(GroupId, usize)>> = vec![None; models.len()];
     // The last method that reached each model, so a method walks each
     // model once.
     let mut reached_by: Vec<usize> = vec![usize::MAX; models.len()];
@@ -271,22 +274,25 @@ fn place_models(forge: &mut Forge) {
                 continue;
             }
             reached_by[m] = i;
-            if let Some(shared) = &mut shared[m] {
+            if let Some((first_group, shared_len)) = &mut shared[m] {
+                let first_path = &groups[first_group.index()].path;
+                let limit = (*shared_len).min(path.len());
                 let mut len = 0;
-                while len < shared.len() && len < path.len() && shared[len] == path[len] {
+                while len < limit && first_path[len] == path[len] {
                     len += 1;
                 }
-                shared.truncate(len);
+                *shared_len = len;
             } else {
-                shared[m] = Some(path.clone());
+                shared[m] = Some((method.group, path.len()));
             }
-            stack.extend_from_slice(&uses[m]);
+            let (start, end) = uses_range[m];
+            stack.extend_from_slice(&uses_buf[start..end]);
         }
     }
     for (m, shared) in shared.into_iter().enumerate() {
         // Every path starts with the root, so the shared one does too.
         let group = shared
-            .and_then(|shared| shared.last().copied())
+            .and_then(|(first_group, len)| len.checked_sub(1).map(|idx| groups[first_group.index()].path[idx]))
             .unwrap_or(GroupId::ROOT);
         models[m].group = group;
         groups[group.index()].models.push(ModelId(m as u32));
@@ -361,7 +367,8 @@ fn models_in(types: &Types<'_>, ty: TypeId, out: &mut Vec<ModelId>, stack: &mut 
 
 /// The objects in `components` of a document, by name.
 struct Index<'d> {
-    schemas: HashMap<&'d str, Schema>,
+    schemas: HashMap<&'d str, (u32, Schema)>,
+    schema_count: usize,
     parameters: HashMap<&'d str, Id<Parameter>>,
     request_bodies: HashMap<&'d str, Id<RequestBody>>,
     responses: HashMap<&'d str, Id<Response>>,
@@ -371,8 +378,21 @@ struct Index<'d> {
 impl<'d> Index<'d> {
     fn new(doc: &'d Doc) -> Index<'d> {
         let components = doc.components;
+        let schema_entries = doc.list(components.schemas);
+        let mut schemas = HashMap::with_capacity(schema_entries.len());
+        let mut next_id = 0u32;
+        for &(name, schema) in schema_entries {
+            let name = doc.str(name);
+            if let Some((_, slot)) = schemas.get_mut(name) {
+                *slot = schema;
+            } else {
+                schemas.insert(name, (next_id, schema));
+                next_id += 1;
+            }
+        }
         Index {
-            schemas: by_name(doc, components.schemas),
+            schemas,
+            schema_count: next_id as usize,
             parameters: by_name(doc, components.parameters),
             request_bodies: by_name(doc, components.request_bodies),
             responses: by_name(doc, components.responses),
@@ -405,10 +425,10 @@ struct Builder<'d> {
 
     groups: Groups,
     /// Each group but the root by its parent and name.
-    group_index: HashMap<(GroupId, Name), GroupId>,
+    group_index: HashMap<(GroupId, NameId), GroupId>,
     methods: Vec<MethodData>,
     /// Each method by group and name.
-    method_index: HashMap<(GroupId, Name), MethodId>,
+    method_index: HashMap<(GroupId, NameId), MethodId>,
     types: Vec<TypeData>,
     /// The type of each scalar, which every use shares.
     scalars: Vec<(Scalar, TypeId)>,
@@ -416,7 +436,13 @@ struct Builder<'d> {
     /// The type of each model, indexed by `ModelId`, which every use
     /// shares.
     model_types: Vec<TypeId>,
-    /// Each model by schema name.
+    /// Top-level `components.schemas` models by dense index from `Index::schemas`.
+    component_models: Vec<Option<TypeId>>,
+    /// Cached metadata for top-level `components.schemas`, indexed by dense id.
+    component_desc: Vec<Option<(&'d str, u32)>>,
+    component_flags: Vec<Option<(SchemaFlags, u32)>>,
+    component_default: Vec<Option<(Option<Id<Json>>, u32)>>,
+    /// Nested `$defs` models by schema name.
     model_index: HashMap<String, ModelId>,
     /// The `$ref`s being written in place, innermost last, to catch one
     /// that leads back to itself.
@@ -428,6 +454,8 @@ struct Builder<'d> {
 
     // The arenas of the `Forge`.
     strings: Strings,
+    /// Every name, indexed by `NameId`.
+    names: Vec<Name>,
     /// Every name of a field, once each, and its ID.
     name_ids: HashMap<Name, NameId>,
     /// The ID of the name each string is written as.
@@ -443,6 +471,9 @@ struct Builder<'d> {
     /// The extensions being collected for the fields, models and contents
     /// whose types are being built, innermost last.
     collecting: Vec<Collected>,
+    /// Shared scratch stack of schema IDs whose extensions were added to
+    /// frames in `collecting`.
+    collected_schemas: Vec<Id<SchemaObject>>,
     /// Lists to build the fields of objects in, kept to be used again.
     spare_fields: Vec<Vec<FieldData>>,
 }
@@ -450,10 +481,10 @@ struct Builder<'d> {
 /// The extensions collected for a field, model or content while its type
 /// is built, as [`Builder::start_extensions`] says.
 struct Collected {
-    /// The schemas whose extensions are in `extensions`, so that a schema
-    /// read again adds none. Only schemas with extensions are kept.
-    schemas: Vec<Id<SchemaObject>>,
-    extensions: Vec<(String, Json)>,
+    own: Span<(String, Json)>,
+    schemas_start: usize,
+    first_schema_span: Span<(String, Json)>,
+    extra_spans: u32,
 }
 
 /// What a [`Builder`] is reading, which is written only for an error.
@@ -485,11 +516,16 @@ impl<'d> Builder<'d> {
             scalars: Vec::new(),
             models: Vec::new(),
             model_types: Vec::new(),
+            component_models: vec![None; index.schema_count],
+            component_desc: vec![None; index.schema_count],
+            component_flags: vec![None; index.schema_count],
+            component_default: vec![None; index.schema_count],
             model_index: HashMap::new(),
             inline_refs: Vec::new(),
             context: Context::None,
             errors: Vec::new(),
             strings: Strings::default(),
+            names: Vec::new(),
             name_ids: HashMap::new(),
             names_by_text: HashMap::new(),
             empty_name: None,
@@ -498,6 +534,7 @@ impl<'d> Builder<'d> {
             values: List::default(),
             extensions,
             collecting: Vec::new(),
+            collected_schemas: Vec::new(),
             spare_fields: Vec::new(),
         }
     }
@@ -511,10 +548,11 @@ impl<'d> Builder<'d> {
     /// field, model or content inside it are collected for that one
     /// instead.
     fn start_extensions(&mut self, own: Span<(String, Json)>) {
-        let extensions = self.extensions.get(own).to_vec();
         self.collecting.push(Collected {
-            schemas: Vec::new(),
-            extensions,
+            own,
+            schemas_start: self.collected_schemas.len(),
+            first_schema_span: Span::default(),
+            extra_spans: 0,
         });
     }
 
@@ -525,21 +563,42 @@ impl<'d> Builder<'d> {
             .collecting
             .pop()
             .expect("extensions are started before they are finished");
-        self.extensions.extend(collected.extensions)
+        if collected.extra_spans == 0 {
+            return collected.own;
+        }
+        if collected.own.is_empty() && collected.extra_spans == 1 {
+            self.collected_schemas.truncate(collected.schemas_start);
+            return collected.first_schema_span;
+        }
+        let start = self.extensions.start();
+        if !collected.own.is_empty() {
+            self.extensions.push_span(collected.own);
+        }
+        for &schema in &self.collected_schemas[collected.schemas_start..] {
+            self.extensions.push_span(self.doc.get(schema).extensions);
+        }
+        self.collected_schemas.truncate(collected.schemas_start);
+        self.extensions.finish(start)
     }
 
     /// Adds the extensions of `schema` to those being collected, unless
     /// they are there already.
     fn schema_extensions(&mut self, schema: Id<SchemaObject>) {
         let span = self.doc.get(schema).extensions;
+        if span.is_empty() {
+            return;
+        }
         let Some(collected) = self.collecting.last_mut() else {
             return;
         };
-        if span.is_empty() || collected.schemas.contains(&schema) {
+        if self.collected_schemas[collected.schemas_start..].contains(&schema) {
             return;
         }
-        collected.schemas.push(schema);
-        collected.extensions.extend_from_slice(self.extensions.get(span));
+        self.collected_schemas.push(schema);
+        if collected.extra_spans == 0 {
+            collected.first_schema_span = span;
+        }
+        collected.extra_spans += 1;
     }
 
     /// Adds a method for each operation in `paths`.
@@ -564,10 +623,10 @@ impl<'d> Builder<'d> {
                 (item.query, HttpMethod::Query, "QUERY"),
                 (item.connect, HttpMethod::Connect, "CONNECT"),
             ];
-            let mut present: Vec<HttpMethod> = Vec::with_capacity(fixed.len());
-            for (operation, http_method, method) in fixed {
+            let mut present: u16 = 0;
+            for (bit, (operation, http_method, method)) in fixed.into_iter().enumerate() {
                 if let Some(operation) = operation {
-                    present.push(http_method.clone());
+                    present |= 1u16 << bit;
                     self.add_operation(path, item, doc.get(operation), http_method, method);
                 }
             }
@@ -575,12 +634,12 @@ impl<'d> Builder<'d> {
             // https://www.rfc-editor.org/rfc/rfc9110#name-overview
             for &(method, operation) in doc.list(item.additional_operations) {
                 let method = doc.str(method);
-                let http_method = match fixed_method(method) {
-                    Some(http_method) => http_method,
-                    None => HttpMethod::Other(method.to_string()),
+                let (http_method, fixed_bit) = match fixed_method(method) {
+                    Some((http_method, bit)) => (http_method, Some(bit)),
+                    None => (HttpMethod::Other(method.to_string()), None),
                 };
                 // The fixed field of the same method wins.
-                if present.contains(&http_method) {
+                if fixed_bit.is_some_and(|bit| present & (1u16 << bit) != 0) {
                     continue;
                 }
                 self.add_operation(path, item, doc.get(operation), http_method, method);
@@ -633,39 +692,58 @@ impl<'d> Builder<'d> {
         // as its group path, or else an `operationId` does, as the group path
         // and the name, or as the name of a method of the root when it has no
         // dot.
-        let (group_names, name, group_error, name_error): (Vec<Name>, Name, &str, &str) =
-            if !definition.method_name.is_empty() {
-                (
-                    doc.list(definition.group_names)
-                        .iter()
-                        .map(|&name| Name::new(doc.str(name)))
-                        .collect(),
-                    Name::new(doc.str(definition.method_name)),
-                    "x-forge-group-name has a group name with no letters or digits",
-                    "x-forge-method-name has no letters or digits",
-                )
-            } else if !definition.operation_id.is_empty() {
-                let operation_id = doc.str(definition.operation_id);
-                let (groups, name) = match operation_id.rsplit_once('.') {
-                    Some((groups, name)) => (groups.split('.').map(Name::new).collect(), name),
-                    None => (Vec::new(), operation_id),
-                };
-                (
-                    groups,
-                    Name::new(name),
-                    "operationId has a group name with no letters or digits",
-                    "operationId has a method name with no letters or digits",
-                )
-            } else {
-                return;
+        let mut group_name_ids: [NameId; 8] = [NameId(0); 8];
+        let mut group_len = 0usize;
+        let mut group_overflow: Vec<NameId> = Vec::new();
+        let (name_id, group_error, name_error): (NameId, &str, &str) = if !definition.method_name.is_empty() {
+            for &gname in doc.list(definition.group_names) {
+                let gid = self.name(doc.str(gname));
+                if group_len < group_name_ids.len() {
+                    group_name_ids[group_len] = gid;
+                    group_len += 1;
+                } else {
+                    group_overflow.push(gid);
+                }
+            }
+            (
+                self.name(doc.str(definition.method_name)),
+                "x-forge-group-name has a group name with no letters or digits",
+                "x-forge-method-name has no letters or digits",
+            )
+        } else if !definition.operation_id.is_empty() {
+            let operation_id = doc.str(definition.operation_id);
+            let name_str = match operation_id.rsplit_once('.') {
+                Some((groups, name)) => {
+                    for part in groups.split('.') {
+                        let gid = self.name(part);
+                        if group_len < group_name_ids.len() {
+                            group_name_ids[group_len] = gid;
+                            group_len += 1;
+                        } else {
+                            group_overflow.push(gid);
+                        }
+                    }
+                    name
+                }
+                None => operation_id,
             };
-        if group_names.iter().any(Name::is_empty) {
-            self.error(group_error);
+            (
+                self.name(name_str),
+                "operationId has a group name with no letters or digits",
+                "operationId has a method name with no letters or digits",
+            )
+        } else {
             return;
-        }
-        if name.is_empty() {
-            self.error(name_error);
-            return;
+        };
+        if let Some(empty) = self.empty_name {
+            if group_name_ids[..group_len].contains(&empty) || group_overflow.contains(&empty) {
+                self.error(group_error);
+                return;
+            }
+            if name_id == empty {
+                self.error(name_error);
+                return;
+            }
         }
         let mut availability = None;
         if let Some(value) = definition.availability {
@@ -679,16 +757,19 @@ impl<'d> Builder<'d> {
         }
         // Without group names, the method is in the root.
         let mut group = GroupId::ROOT;
-        for group_name in group_names {
-            group = self.child(group, group_name);
+        for &group_name_id in &group_name_ids[..group_len] {
+            group = self.child(group, group_name_id);
+        }
+        for group_name_id in group_overflow {
+            group = self.child(group, group_name_id);
         }
         let id = MethodId(u32::try_from(self.methods.len()).expect("fewer than 2^32 methods"));
-        match self.method_index.entry((group, name.clone())) {
+        match self.method_index.entry((group, name_id)) {
             Entry::Occupied(entry) => {
                 let other = &self.methods[entry.get().index()];
                 let message = format!(
                     "method {:?} is also {} {} in the same group",
-                    name.words().join(" "),
+                    self.names[name_id.index()].words().join(" "),
                     other.http_method.as_str(),
                     self.strings.get(other.path)
                 );
@@ -700,6 +781,7 @@ impl<'d> Builder<'d> {
                 entry.insert(id);
             }
         }
+        let name = self.names[name_id.index()].clone();
 
         // The rest is the operation's, which every alias shares, so an
         // error in it names the operation, and is reported once.
@@ -779,17 +861,16 @@ impl<'d> Builder<'d> {
 
     /// Returns the group `name` inside `parent`, adding it if it is
     /// missing.
-    fn child(&mut self, parent: GroupId, name: Name) -> GroupId {
-        let key = (parent, name);
+    fn child(&mut self, parent: GroupId, name_id: NameId) -> GroupId {
+        let key = (parent, name_id);
         if let Some(&id) = self.group_index.get(&key) {
             return id;
         }
-        let name = &key.1;
         let id = GroupId(u32::try_from(self.groups.len()).expect("fewer than 2^32 groups"));
         let mut path = self.groups[parent.index()].path.clone();
         path.push(id);
         self.groups.push(GroupData {
-            name: name.clone(),
+            name: self.names[name_id.index()].clone(),
             description: String::new(),
             groups: Vec::new(),
             path,
@@ -1050,8 +1131,15 @@ impl<'d> Builder<'d> {
         }
         let name = Name::new(text);
         let empty = name.is_empty();
-        let next = NameId(u32::try_from(self.name_ids.len()).expect("fewer than 2^32 names"));
-        let id = *self.name_ids.entry(name).or_insert(next);
+        let id = match self.name_ids.entry(name) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let id = NameId(u32::try_from(self.names.len()).expect("fewer than 2^32 names"));
+                self.names.push(entry.key().clone());
+                entry.insert(id);
+                id
+            }
+        };
         if empty {
             self.empty_name = Some(id);
         }
@@ -1216,6 +1304,25 @@ impl<'d> Builder<'d> {
     fn contents(&mut self, content: Span<(Str, MediaType)>) -> (Vec<ContentData>, Option<u32>) {
         let doc = self.doc;
         let content = doc.list(content);
+        if content.is_empty() {
+            return (Vec::new(), None);
+        }
+        if let &[(media_type, object)] = content {
+            let media_type = doc.str(media_type);
+            let schema = object.schema;
+            self.start_extensions(object.extensions);
+            let ty = self.ty(schema);
+            let extensions = self.finish_extensions();
+            let description = self.schema_description(schema);
+            let json = is_json(media_type).then_some(0);
+            let data = ContentData {
+                media_type: self.strings.push(media_type),
+                ty,
+                description: self.strings.push(description),
+                extensions,
+            };
+            return (vec![data], json);
+        }
         let mut entries: Vec<(&'d str, MediaType)> = Vec::with_capacity(content.len());
         for &(media_type, object) in content {
             entries.push((doc.str(media_type), object));
@@ -1359,18 +1466,18 @@ impl<'d> Builder<'d> {
 /// Returns the method of the fixed field of a Path Item Object that is
 /// `method` as a request sends it, such as `GET`, or `None` if there is
 /// none.
-fn fixed_method(method: &str) -> Option<HttpMethod> {
+fn fixed_method(method: &str) -> Option<(HttpMethod, u32)> {
     match method {
-        "GET" => Some(HttpMethod::Get),
-        "PUT" => Some(HttpMethod::Put),
-        "POST" => Some(HttpMethod::Post),
-        "DELETE" => Some(HttpMethod::Delete),
-        "OPTIONS" => Some(HttpMethod::Options),
-        "HEAD" => Some(HttpMethod::Head),
-        "PATCH" => Some(HttpMethod::Patch),
-        "TRACE" => Some(HttpMethod::Trace),
-        "QUERY" => Some(HttpMethod::Query),
-        "CONNECT" => Some(HttpMethod::Connect),
+        "GET" => Some((HttpMethod::Get, 0)),
+        "PUT" => Some((HttpMethod::Put, 1)),
+        "POST" => Some((HttpMethod::Post, 2)),
+        "DELETE" => Some((HttpMethod::Delete, 3)),
+        "OPTIONS" => Some((HttpMethod::Options, 4)),
+        "HEAD" => Some((HttpMethod::Head, 5)),
+        "PATCH" => Some((HttpMethod::Patch, 6)),
+        "TRACE" => Some((HttpMethod::Trace, 7)),
+        "QUERY" => Some((HttpMethod::Query, 8)),
+        "CONNECT" => Some((HttpMethod::Connect, 9)),
         _ => None,
     }
 }
@@ -1486,15 +1593,24 @@ impl<'d> Builder<'d> {
     /// `components.schemas` or in the `$defs` of one, or else the type of
     /// what it points to, written in place.
     fn ref_ty(&mut self, reference: &str) -> TypeId {
-        let (target, schema_name) = match self.resolve(reference) {
+        let (target, resolved) = match self.resolve(reference) {
             Ok(resolved) => resolved,
             Err(err) => {
                 self.error(err);
                 return self.scalar(Scalar::Unknown);
             }
         };
-        if let Some(schema_name) = schema_name {
-            return self.model(schema_name, target);
+        match resolved {
+            ResolvedModel::Component(idx, name) => {
+                if let Some(model_ty) = self.component_models[idx as usize] {
+                    return model_ty;
+                }
+                return self.model(Some(idx), Cow::Borrowed(name), target);
+            }
+            ResolvedModel::Defs(schema_name) => {
+                return self.model(None, schema_name, target);
+            }
+            ResolvedModel::Inline => {}
         }
         if self.inline_refs.iter().any(|r| r == reference) {
             self.error(format_args!("$ref {reference:?} leads back to itself"));
@@ -1508,11 +1624,12 @@ impl<'d> Builder<'d> {
 
     /// Returns the type of the model with schema name `schema_name`,
     /// whose schema is `schema`, adding the model if it is new.
-    fn model(&mut self, schema_name: Cow<'_, str>, schema: Schema) -> TypeId {
-        if let Some(&id) = self.model_index.get(schema_name.as_ref()) {
+    fn model(&mut self, component: Option<u32>, schema_name: Cow<'_, str>, schema: Schema) -> TypeId {
+        if component.is_none()
+            && let Some(&id) = self.model_index.get(schema_name.as_ref())
+        {
             return self.model_types[id.index()];
         }
-        let schema_name = schema_name.into_owned();
         let doc = self.doc;
         let id = ModelId(u32::try_from(self.models.len()).expect("fewer than 2^32 models"));
         let mut name = None;
@@ -1529,13 +1646,13 @@ impl<'d> Builder<'d> {
         }
         let name = match name {
             Some(name) => name,
-            None => model_name(&schema_name),
+            None => model_name(schema_name.as_ref()),
         };
         // The type and extensions are set once the schema is read, which
         // can use the model itself.
         let unknown = self.scalar(Scalar::Unknown);
         self.models.push(ModelData {
-            schema_name: self.strings.push(&schema_name),
+            schema_name: self.strings.push(schema_name.as_ref()),
             name,
             // Placed once every method is read.
             group: GroupId::ROOT,
@@ -1547,7 +1664,11 @@ impl<'d> Builder<'d> {
         let model_ty = self.push(TypeData::Model(id));
         self.model_types.push(model_ty);
         let context = mem::replace(&mut self.context, Context::Schema(id));
-        self.model_index.insert(schema_name, id);
+        if let Some(idx) = component {
+            self.component_models[idx as usize] = Some(model_ty);
+        } else {
+            self.model_index.insert(schema_name.into_owned(), id);
+        }
         // A `$ref` written in place outside the model does not lead back
         // to itself through it, since the model is not written in place.
         let inline_refs = mem::take(&mut self.inline_refs);
@@ -1575,7 +1696,7 @@ impl<'d> Builder<'d> {
         if reference.is_empty() {
             return self.ty(schema);
         }
-        let Ok((target, Some(_))) = self.resolve(reference) else {
+        let Ok((target, ResolvedModel::Component(..) | ResolvedModel::Defs(..))) = self.resolve(reference) else {
             return self.ty(schema);
         };
         if self.inline_refs.iter().any(|r| r == reference) {
@@ -2099,14 +2220,21 @@ impl<'d> Builder<'d> {
     /// Returns an empty string if there is none, if a `$ref` does not
     /// point to a schema, which reading the schema's type reports, or if
     /// `$ref`s lead back to themselves.
-    fn schema_description(&self, schema: Schema) -> &'d str {
+    fn schema_description(&mut self, schema: Schema) -> &'d str {
+        let Schema::Object(id) = schema else {
+            return "";
+        };
+        let obj = self.doc.get(id);
+        if obj.reference.is_empty() && (self.v30 || obj.all_of.is_empty()) {
+            return self.doc.str(obj.description);
+        }
         // Each schema read, which bounds schemas that lead back to
         // themselves through `allOf` as well as `$ref`.
         let mut budget = 64;
         self.description_in(schema, &mut budget)
     }
 
-    fn description_in(&self, schema: Schema, budget: &mut u32) -> &'d str {
+    fn description_in(&mut self, schema: Schema, budget: &mut u32) -> &'d str {
         if *budget == 0 {
             return "";
         }
@@ -2121,8 +2249,24 @@ impl<'d> Builder<'d> {
             return doc.str(object.description);
         }
         if has_ref {
-            if let Ok((target, _)) = self.resolve(doc.str(object.reference)) {
-                let description = self.description_in(target, budget);
+            if let Ok((target, resolved)) = self.resolve(doc.str(object.reference)) {
+                let description = if let ResolvedModel::Component(idx, _) = resolved {
+                    if let Some((cached, cost)) = self.component_desc[idx as usize]
+                        && cost <= *budget
+                    {
+                        *budget -= cost;
+                        cached
+                    } else {
+                        let before = *budget;
+                        let desc = self.description_in(target, budget);
+                        if *budget > 0 {
+                            self.component_desc[idx as usize] = Some((desc, before - *budget));
+                        }
+                        desc
+                    }
+                } else {
+                    self.description_in(target, budget)
+                };
                 if !description.is_empty() || self.v30 {
                     return description;
                 }
@@ -2151,25 +2295,54 @@ impl<'d> Builder<'d> {
     /// `None` if there is none, if a `$ref` does not point to a schema,
     /// which reading the schema's type reports, or if `$ref`s lead back to
     /// themselves.
-    fn schema_default(&self, mut schema: Schema) -> Option<Id<Json>> {
-        let doc = self.doc;
-        for _ in 0..32 {
-            let Schema::Object(object) = schema else {
-                return None;
-            };
-            let object = doc.get(object);
-            let has_ref = !object.reference.is_empty();
-            if object.default.is_some() && !(has_ref && self.v30) {
-                return object.default;
-            }
-            if !has_ref {
-                return None;
-            }
-            schema = self.resolve(doc.str(object.reference)).ok()?.0;
+    fn schema_default(&mut self, schema: Schema) -> Option<Id<Json>> {
+        let Schema::Object(id) = schema else {
+            return None;
+        };
+        let obj = self.doc.get(id);
+        if obj.reference.is_empty() {
+            return obj.default;
         }
-        // `$ref`s that lead back to themselves, with no default on the
-        // way.
-        None
+        let mut hops = 32;
+        self.default_in(schema, &mut hops)
+    }
+
+    fn default_in(&mut self, schema: Schema, remaining: &mut u32) -> Option<Id<Json>> {
+        if *remaining == 0 {
+            return None;
+        }
+        *remaining -= 1;
+        let doc = self.doc;
+        let Schema::Object(object) = schema else {
+            return None;
+        };
+        let object = doc.get(object);
+        let has_ref = !object.reference.is_empty();
+        if object.default.is_some() && !(has_ref && self.v30) {
+            return object.default;
+        }
+        if !has_ref {
+            return None;
+        }
+        let Ok((target, resolved)) = self.resolve(doc.str(object.reference)) else {
+            return None;
+        };
+        if let ResolvedModel::Component(idx, _) = resolved {
+            if let Some((cached, cost)) = self.component_default[idx as usize]
+                && cost <= *remaining
+            {
+                *remaining -= cost;
+                return cached;
+            }
+            let before = *remaining;
+            let val = self.default_in(target, remaining);
+            if *remaining > 0 {
+                self.component_default[idx as usize] = Some((val, before - *remaining));
+            }
+            val
+        } else {
+            self.default_in(target, remaining)
+        }
     }
 
     /// Returns whether `schema` is read-only and sensitive, as a field
@@ -2187,14 +2360,24 @@ impl<'d> Builder<'d> {
     /// flags count. The walk stops at a `$ref` that does not point to a
     /// schema, which reading the schema's type reports, and after 64
     /// schemas, which lead back to themselves.
-    fn schema_flags(&self, schema: Schema) -> SchemaFlags {
+    fn schema_flags(&mut self, schema: Schema) -> SchemaFlags {
+        let Schema::Object(id) = schema else {
+            return SchemaFlags::default();
+        };
+        let obj = self.doc.get(id);
+        if obj.reference.is_empty() && obj.all_of.is_empty() {
+            return SchemaFlags {
+                read_only: obj.read_only,
+                sensitive: obj.sensitive,
+            };
+        }
         let mut flags = SchemaFlags::default();
         let mut budget = 64;
         self.flags_in(schema, &mut flags, &mut budget);
         flags
     }
 
-    fn flags_in(&self, schema: Schema, flags: &mut SchemaFlags, budget: &mut u32) {
+    fn flags_in(&mut self, schema: Schema, flags: &mut SchemaFlags, budget: &mut u32) {
         if *budget == 0 || (flags.read_only && flags.sensitive) {
             return;
         }
@@ -2208,10 +2391,29 @@ impl<'d> Builder<'d> {
         flags.read_only |= object.read_only && !(has_ref && self.v30);
         flags.sensitive |= object.sensitive;
         if has_ref {
-            let Ok((target, _)) = self.resolve(doc.str(object.reference)) else {
+            let Ok((target, resolved)) = self.resolve(doc.str(object.reference)) else {
                 return;
             };
-            self.flags_in(target, flags, budget);
+            if let ResolvedModel::Component(idx, _) = resolved {
+                if let Some((cached, cost)) = self.component_flags[idx as usize]
+                    && cost <= *budget
+                {
+                    *budget -= cost;
+                    flags.read_only |= cached.read_only;
+                    flags.sensitive |= cached.sensitive;
+                } else {
+                    let before = *budget;
+                    let mut sub = SchemaFlags::default();
+                    self.flags_in(target, &mut sub, budget);
+                    if *budget > 0 && !(sub.read_only && sub.sensitive) {
+                        self.component_flags[idx as usize] = Some((sub, before - *budget));
+                    }
+                    flags.read_only |= sub.read_only;
+                    flags.sensitive |= sub.sensitive;
+                }
+            } else {
+                self.flags_in(target, flags, budget);
+            }
             if self.v30 {
                 return;
             }
@@ -2238,11 +2440,20 @@ impl<'d> Builder<'d> {
         None
     }
 
-    /// Returns the schema `reference` points to, and its schema name if it
+    /// Returns the schema `reference` points to, and its model identity if it
     /// is a model: a schema in `components.schemas`, or in the `$defs` of
     /// one. Only `$ref`s into `components.schemas` are covered.
-    fn resolve<'r>(&self, reference: &'r str) -> Result<(Schema, Option<Cow<'r, str>>), String> {
+    fn resolve<'r>(&self, reference: &'r str) -> Result<(Schema, ResolvedModel<'r>), String> {
         let doc = self.doc;
+        if let Some(name) = reference.strip_prefix("#/components/schemas/")
+            && !name.is_empty()
+            && !name.bytes().any(|b| matches!(b, b'/' | b'~' | b'%'))
+        {
+            return match self.index.schemas.get(name) {
+                Some(&(idx, schema)) => Ok((schema, ResolvedModel::Component(idx, name))),
+                None => Err(format!("$ref {reference:?} points to nothing")),
+            };
+        }
         let mut segments = pointer(reference)?;
         let not_covered = || format!("$ref {reference:?} is not covered: only $refs into components.schemas are");
         let (Some(components), Some(schemas), Some(name)) = (segments.next(), segments.next(), segments.next()) else {
@@ -2252,12 +2463,18 @@ impl<'d> Builder<'d> {
             return Err(not_covered());
         }
         let points_to_nothing = || format!("$ref {reference:?} points to nothing");
-        let Some(&(mut schema)) = self.index.schemas.get(name.as_ref()) else {
+        let Some(&(idx, mut schema)) = self.index.schemas.get(name.as_ref()) else {
             return Err(points_to_nothing());
         };
+        let mut rest = segments.peekable();
+        if rest.peek().is_none() {
+            return match name {
+                Cow::Borrowed(s) => Ok((schema, ResolvedModel::Component(idx, s))),
+                Cow::Owned(s) => Ok((schema, ResolvedModel::Defs(Cow::Owned(s)))),
+            };
+        }
         // The schema name, while every segment so far is in `$defs`.
         let mut schema_name = Some(name);
-        let mut rest = segments.peekable();
         while let Some(key) = rest.next() {
             let Schema::Object(object) = schema else {
                 return Err(points_to_nothing());
@@ -2293,7 +2510,11 @@ impl<'d> Builder<'d> {
             }
             schema = child;
         }
-        Ok((schema, schema_name))
+        let resolved = match schema_name {
+            Some(name) => ResolvedModel::Defs(name),
+            None => ResolvedModel::Inline,
+        };
+        Ok((schema, resolved))
     }
 
     /// Returns `ty`, or the union of it and null if `nullable`.
@@ -2323,6 +2544,13 @@ impl<'d> Builder<'d> {
         self.types.push(data);
         id
     }
+}
+
+/// How a resolved `$ref` maps to a model.
+enum ResolvedModel<'r> {
+    Component(u32, &'r str),
+    Defs(Cow<'r, str>),
+    Inline,
 }
 
 /// What [`Builder::schema_flags`] reads of a schema, its `$ref`s and its

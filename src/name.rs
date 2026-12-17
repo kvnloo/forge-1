@@ -21,6 +21,9 @@ pub struct Name {
 impl Name {
     /// Returns the name written as `s`.
     pub fn new(s: &str) -> Name {
+        if s.is_ascii() {
+            return Name::new_ascii(s);
+        }
         let mut words = Vec::new();
         // Where the word being read starts in `s`, and its last character.
         let mut word: Option<(usize, char)> = None;
@@ -49,6 +52,43 @@ impl Name {
             word = Some((start, c));
         }
         flush(&mut words, s, &mut word, s.len());
+        Name { words }
+    }
+
+    fn new_ascii(s: &str) -> Name {
+        let bytes = s.as_bytes();
+        let mut words = Vec::new();
+        let mut start: Option<usize> = None;
+        let mut prev: u8 = 0;
+        let mut has_upper = false;
+        for (i, &b) in bytes.iter().enumerate() {
+            if !b.is_ascii_alphanumeric() {
+                if let Some(st) = start.take() {
+                    push_ascii_word(&mut words, &s[st..i], has_upper);
+                    has_upper = false;
+                }
+                continue;
+            }
+            let is_upper = b.is_ascii_uppercase();
+            if is_upper && let Some(st) = start {
+                let next_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+                if prev.is_ascii_lowercase() || prev.is_ascii_digit() || (prev.is_ascii_uppercase() && next_lower) {
+                    push_ascii_word(&mut words, &s[st..i], has_upper);
+                    start = Some(i);
+                    has_upper = true;
+                    prev = b;
+                    continue;
+                }
+            }
+            if start.is_none() {
+                start = Some(i);
+            }
+            has_upper |= is_upper;
+            prev = b;
+        }
+        if let Some(st) = start {
+            push_ascii_word(&mut words, &s[st..], has_upper);
+        }
         Name { words }
     }
 
@@ -105,6 +145,14 @@ impl Name {
 
 /// Ends the word being read, if there is one, at byte `end` of `s`, and
 /// adds it to `words` in lower case.
+fn push_ascii_word(words: &mut Vec<String>, slice: &str, has_upper: bool) {
+    if has_upper {
+        words.push(slice.to_ascii_lowercase());
+    } else {
+        words.push(slice.to_owned());
+    }
+}
+
 fn flush(words: &mut Vec<String>, s: &str, word: &mut Option<(usize, char)>, end: usize) {
     if let Some((start, _)) = word.take() {
         words.push(s[start..end].to_lowercase());
@@ -176,6 +224,21 @@ mod tests {
         let mut names = ["pet_store", "Pet", "apiKey", "API"].map(Name::new);
         names.sort();
         assert_eq!(names.map(|n| n.snake()), ["api", "api_key", "pet", "pet_store"]);
+    }
+
+    #[test]
+    fn ascii_and_unicode_splitting() {
+        for (input, expected) in [
+            ("XMLHttpRequest2Id", &["xml", "http", "request2", "id"][..]),
+            ("ALLCAPS", &["allcaps"]),
+            ("aB", &["a", "b"]),
+            ("v2API", &["v2", "api"]),
+            ("caféName", &["café", "name"]),
+            ("überXMLParser", &["über", "xml", "parser"]),
+            ("___", &[]),
+        ] {
+            assert_eq!(Name::new(input).words(), expected, "input={input:?}");
+        }
     }
 
     #[test]

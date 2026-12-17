@@ -169,6 +169,21 @@ impl<T> List<T> {
         self.scratch.push(item);
     }
 
+    /// Returns the items added to the list `start` started so far.
+    pub(crate) fn scratch_mut(&mut self, start: usize) -> &mut [T] {
+        &mut self.scratch[start..]
+    }
+
+    /// Appends clones of the items in `span` to the list started last.
+    pub(crate) fn push_span(&mut self, span: Span<T>)
+    where
+        T: Clone,
+    {
+        let start = span.start as usize;
+        self.scratch
+            .extend_from_slice(&self.items[start..start + span.len as usize]);
+    }
+
     /// Finishes the list `start` started, and returns it.
     pub(crate) fn finish(&mut self, start: usize) -> Span<T> {
         if self.scratch.len() == start {
@@ -248,6 +263,24 @@ mod tests {
 
         assert_eq!(list.get(inner), [2, 3]);
         assert_eq!(list.get(outer), [1, 4]);
+    }
+
+    #[test]
+    fn scratch_mut_and_push_span_preserve_nesting() {
+        let mut list = List::default();
+        let a = list.extend([10, 20]);
+        let outer = list.start();
+        list.push(1);
+        let inner = list.start();
+        list.push(2);
+        list.scratch_mut(inner)[0] = 3;
+        let inner_span = list.finish(inner);
+        list.push_span(a);
+        list.scratch_mut(outer)[0] = 9;
+        let outer_span = list.finish(outer);
+
+        assert_eq!(list.get(inner_span), [3]);
+        assert_eq!(list.get(outer_span), [9, 10, 20]);
     }
 
     #[test]

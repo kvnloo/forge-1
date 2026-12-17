@@ -27,7 +27,7 @@ use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqA
 use super::read::{Keys, first, keys};
 use crate::Name;
 use crate::arena::{Id, List, Span, Str, Strings};
-use crate::json::{self, Json};
+use crate::json::Json;
 
 /// An OpenAPI document: the fields of the OpenAPI Object at its root, and
 /// the arenas of the objects in it.
@@ -109,6 +109,14 @@ impl Doc {
         let arena = T::arena_mut(self);
         arena.push(node);
         Id::new(arena.len() - 1)
+    }
+
+    fn push_extension(&mut self, start: usize, key: String, value: Json) {
+        if let Some((_, old)) = self.extensions.scratch_mut(start).iter_mut().find(|(k, _)| *k == key) {
+            *old = value;
+        } else {
+            self.extensions.push((key, value));
+        }
     }
 }
 
@@ -1056,13 +1064,17 @@ impl<'de, K: Keys> Deserialize<'de> for Key<K> {
 /// apart until the object is read, as for an operation, an extension
 /// written again replaces the first. Empty, `extensions` allocates nothing.
 fn next_key<'de, K: Keys, A: MapAccess<'de>>(
+    doc: &mut Doc,
     map: &mut A,
-    extensions: &mut Vec<(String, Json)>,
+    extensions: usize,
 ) -> Result<Option<K>, A::Error> {
     while let Some(key) = map.next_key::<Key<K>>()? {
         match key {
             Key::Read(key) => return Ok(Some(key)),
-            Key::Extension(name) => json::insert(extensions, name, map.next_value()?),
+            Key::Extension(name) => {
+                let value = map.next_value()?;
+                doc.push_extension(extensions, name, value);
+            }
         }
     }
     Ok(None)
@@ -1079,15 +1091,15 @@ impl ReadObject for MediaType {
     fn read_object<'de, A: MapAccess<'de>>(doc: &mut Doc, mut map: A) -> Result<MediaType, A::Error> {
         let mut media_type = MediaType::default();
         let mut seen = 0;
-        let mut extensions = Vec::new();
-        while let Some(key) = next_key::<MediaTypeKey, _>(&mut map, &mut extensions)? {
+        let extensions = doc.extensions.start();
+        while let Some(key) = next_key::<MediaTypeKey, _>(doc, &mut map, extensions)? {
             key.once(&mut seen)?;
             match key {
                 MediaTypeKey::Schema => media_type.schema = map.next_value_seed(seed::<Schema>(doc))?,
                 MediaTypeKey::Other => skip(&mut map)?,
             }
         }
-        media_type.extensions = doc.extensions.extend(extensions);
+        media_type.extensions = doc.extensions.finish(extensions);
         Ok(media_type)
     }
 }
@@ -1136,8 +1148,8 @@ impl<'de> Visitor<'de> for DocumentVisitor<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let doc = self.0;
         let mut seen = 0;
-        let mut extensions = Vec::new();
-        while let Some(key) = next_key::<DocumentKey, _>(&mut map, &mut extensions)? {
+        let extensions = doc.extensions.start();
+        while let Some(key) = next_key::<DocumentKey, _>(doc, &mut map, extensions)? {
             key.once(&mut seen)?;
             match key {
                 DocumentKey::Openapi => doc.openapi = map.next_value()?,
@@ -1153,7 +1165,7 @@ impl<'de> Visitor<'de> for DocumentVisitor<'_> {
                 DocumentKey::Other => skip(&mut map)?,
             }
         }
-        doc.document_extensions = doc.extensions.extend(extensions);
+        doc.document_extensions = doc.extensions.finish(extensions);
         Ok(())
     }
 }
@@ -1174,8 +1186,8 @@ impl ReadObject for Info {
     fn read_object<'de, A: MapAccess<'de>>(doc: &mut Doc, mut map: A) -> Result<Info, A::Error> {
         let mut info = Info::default();
         let mut seen = 0;
-        let mut extensions = Vec::new();
-        while let Some(key) = next_key::<InfoKey, _>(&mut map, &mut extensions)? {
+        let extensions = doc.extensions.start();
+        while let Some(key) = next_key::<InfoKey, _>(doc, &mut map, extensions)? {
             key.once(&mut seen)?;
             match key {
                 InfoKey::Title => info.title = map.next_value()?,
@@ -1185,7 +1197,7 @@ impl ReadObject for Info {
                 InfoKey::Other => skip(&mut map)?,
             }
         }
-        info.extensions = doc.extensions.extend(extensions);
+        info.extensions = doc.extensions.finish(extensions);
         Ok(info)
     }
 }
@@ -1346,18 +1358,21 @@ impl ReadObject for Alias {
         let mut definition = Definition::default();
         let mut seen = 0;
         // As for an operation.
-        let mut extensions = Vec::new();
+        let extensions = doc.extensions.start();
         while let Some(field) = map.next_key::<AliasField>()? {
             match field {
                 AliasField::Definition(key) => {
                     key.once(&mut seen)?;
                     definition.read_value(doc, &mut map, key)?;
                 }
-                AliasField::Extension(name) => json::insert(&mut extensions, name, map.next_value()?),
+                AliasField::Extension(name) => {
+                    let value = map.next_value()?;
+                    doc.push_extension(extensions, name, value);
+                }
                 AliasField::Other => skip(&mut map)?,
             }
         }
-        definition.extensions = doc.extensions.extend(extensions);
+        definition.extensions = doc.extensions.finish(extensions);
         Ok(definition)
     }
 }
@@ -1513,7 +1528,7 @@ impl ReadObject for Operation {
         let mut seen_definition = 0;
         // Kept apart until the operation is read, so that an extension
         // written again can replace the first. Empty, it allocates nothing.
-        let mut extensions = Vec::new();
+        let extensions = doc.extensions.start();
         while let Some(field) = map.next_key::<OperationField>()? {
             let key = match field {
                 OperationField::Key(key) => key,
@@ -1523,7 +1538,8 @@ impl ReadObject for Operation {
                     continue;
                 }
                 OperationField::Extension(name) => {
-                    json::insert(&mut extensions, name, map.next_value()?);
+                    let value = map.next_value()?;
+                    doc.push_extension(extensions, name, value);
                     continue;
                 }
             };
@@ -1549,7 +1565,7 @@ impl ReadObject for Operation {
                 OperationKey::Other => skip(&mut map)?,
             }
         }
-        operation.definition.extensions = doc.extensions.extend(extensions);
+        operation.definition.extensions = doc.extensions.finish(extensions);
         Ok(doc.add(operation))
     }
 }
@@ -1613,8 +1629,8 @@ impl ReadObject for Parameter {
     fn read_object<'de, A: MapAccess<'de>>(doc: &mut Doc, mut map: A) -> Result<Id<Parameter>, A::Error> {
         let mut param = Parameter::default();
         let mut seen = 0;
-        let mut extensions = Vec::new();
-        while let Some(key) = next_key::<ParameterKey, _>(&mut map, &mut extensions)? {
+        let extensions = doc.extensions.start();
+        while let Some(key) = next_key::<ParameterKey, _>(doc, &mut map, extensions)? {
             key.once(&mut seen)?;
             match key {
                 ParameterKey::Ref => param.reference = map.next_value_seed(seed::<Reference>(doc))?,
@@ -1635,7 +1651,7 @@ impl ReadObject for Parameter {
                 ParameterKey::Other => skip(&mut map)?,
             }
         }
-        param.extensions = doc.extensions.extend(extensions);
+        param.extensions = doc.extensions.finish(extensions);
         Ok(doc.add(param))
     }
 }
@@ -1656,8 +1672,8 @@ impl ReadObject for RequestBody {
     fn read_object<'de, A: MapAccess<'de>>(doc: &mut Doc, mut map: A) -> Result<Id<RequestBody>, A::Error> {
         let mut body = RequestBody::default();
         let mut seen = 0;
-        let mut extensions = Vec::new();
-        while let Some(key) = next_key::<RequestBodyKey, _>(&mut map, &mut extensions)? {
+        let extensions = doc.extensions.start();
+        while let Some(key) = next_key::<RequestBodyKey, _>(doc, &mut map, extensions)? {
             key.once(&mut seen)?;
             match key {
                 RequestBodyKey::Ref => body.reference = map.next_value_seed(seed::<Reference>(doc))?,
@@ -1671,7 +1687,7 @@ impl ReadObject for RequestBody {
                 RequestBodyKey::Other => skip(&mut map)?,
             }
         }
-        body.extensions = doc.extensions.extend(extensions);
+        body.extensions = doc.extensions.finish(extensions);
         Ok(doc.add(body))
     }
 }
@@ -1691,8 +1707,8 @@ impl ReadObject for Response {
     fn read_object<'de, A: MapAccess<'de>>(doc: &mut Doc, mut map: A) -> Result<Id<Response>, A::Error> {
         let mut response = Response::default();
         let mut seen = 0;
-        let mut extensions = Vec::new();
-        while let Some(key) = next_key::<ResponseKey, _>(&mut map, &mut extensions)? {
+        let extensions = doc.extensions.start();
+        while let Some(key) = next_key::<ResponseKey, _>(doc, &mut map, extensions)? {
             key.once(&mut seen)?;
             match key {
                 ResponseKey::Ref => response.reference = map.next_value_seed(seed::<Reference>(doc))?,
@@ -1705,7 +1721,7 @@ impl ReadObject for Response {
                 ResponseKey::Other => skip(&mut map)?,
             }
         }
-        response.extensions = doc.extensions.extend(extensions);
+        response.extensions = doc.extensions.finish(extensions);
         Ok(doc.add(response))
     }
 }
@@ -1752,8 +1768,8 @@ impl ReadObject for SchemaObject {
     fn read_object<'de, A: MapAccess<'de>>(doc: &mut Doc, mut map: A) -> Result<Id<SchemaObject>, A::Error> {
         let mut schema = SchemaObject::default();
         let mut seen = 0;
-        let mut extensions = Vec::new();
-        while let Some(key) = next_key::<SchemaKey, _>(&mut map, &mut extensions)? {
+        let extensions = doc.extensions.start();
+        while let Some(key) = next_key::<SchemaKey, _>(doc, &mut map, extensions)? {
             key.once(&mut seen)?;
             match key {
                 SchemaKey::Ref => schema.reference = map.next_value_seed(seed::<Reference>(doc))?,
@@ -1803,7 +1819,7 @@ impl ReadObject for SchemaObject {
                 SchemaKey::Other => skip(&mut map)?,
             }
         }
-        schema.extensions = doc.extensions.extend(extensions);
+        schema.extensions = doc.extensions.finish(extensions);
         Ok(doc.add(schema))
     }
 }

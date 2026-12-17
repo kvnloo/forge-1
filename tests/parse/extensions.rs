@@ -780,3 +780,34 @@ fn every_extension_of_what_forge_reads_is_kept_somewhere() {
     let expected: BTreeSet<String> = (1..=18).map(|n| n.to_string()).collect();
     assert_eq!(every_extension(&forge), expected);
 }
+
+#[test]
+fn duplicate_extension_across_nested_object_keeps_last_value() {
+    let forge = parse(
+        r#"{
+          "openapi": "3.1.0",
+          "info": {"title": "t", "version": "1"},
+          "paths": {
+            "/items": {
+              "get": {
+                "x-forge-group-name": ["items"],
+                "x-forge-method-name": "list",
+                "x-custom": "first",
+                "responses": {"200": {
+                  "description": "ok",
+                  "x-resp": "inner",
+                  "content": {"application/json": {"schema": {"type": "string", "x-schema": true}}}
+                }},
+                "x-custom": "second"
+              }
+            }
+          }
+        }"#,
+    );
+    let m = method(&forge, "items.list");
+    assert_eq!(m.extension("x-custom").and_then(Json::as_str), Some("second"));
+    let r = m.responses().next().unwrap();
+    assert_eq!(r.extension("x-resp").and_then(Json::as_str), Some("inner"));
+    let c = r.contents().next().unwrap();
+    assert_eq!(c.extension("x-schema").and_then(Json::as_bool), Some(true));
+}
